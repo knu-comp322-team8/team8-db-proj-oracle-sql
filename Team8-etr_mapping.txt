@@ -1,0 +1,700 @@
+================================================================================
+ER Schema → Relational Schema 매핑 문서
+================================================================================
+팀명: Team8
+최종 작성일: 2025-10-28
+목적: ER Schema가 어떻게 관계형 Schema로 매핑되었는지 관계 순으로 설명
+
+================================================================================
+전체 엔티티 매핑 개요
+================================================================================
+
+본 프로젝트는 사내 오픈소스 LLM 관리 대시보드를 위한 데이터베이스로,
+총 10개의 엔티티(Strong Entity 9개 + Weak Entity 1개)와 13개의 관계로 구성됩니다.
+
+**엔티티 분류**:
+1. 조직 및 사용자 도메인 (5개):
+   - DEPARTMENT, USER, PROJECT, SESSIONS, SESSION_LOGS (Weak Entity)
+
+2. 모델 및 배포 도메인 (5개):
+   - MODEL, MODEL_CONFIG, DEPLOYMENTS, DATASET, PROMPT_TEMPLATE
+
+**테이블 생성 순서 (의존성 기준)**:
+DEPARTMENT → USER → PROJECT → MODEL → MODEL_CONFIG → DATASET
+→ DEPLOYMENTS → PROMPT_TEMPLATE → SESSIONS → SESSION_LOGS
+
+## 1. DEPARTMENT (부서)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 조직의 부서 구조를 표현하는 엔티티입니다.
+  사용자와 프로젝트를 조직 단위로 그룹화하여 관리하며, 부서별 자원 할당의 기준이 됩니다.
+
+- **속성**:
+  * **department_id (Key Attribute)** - 부서 고유 식별자
+  * department_name - 부서명 (AI연구팀, 데이터분석팀 등)
+
+- **관계**:
+  * USER와 **1:1** 관계 (MANAGES)
+    - DEPARTMENT → USER: Total Participation (반드시 관리자 필요)
+    - USER → DEPARTMENT: Partial Participation (관리자가 아닐 수 있음)
+  * USER와 **1:N** 관계 (WORKS_FOR)
+    - DEPARTMENT → USER: Total Participation (반드시 직원 보유)
+    - USER → DEPARTMENT: Total Participation (반드시 부서 소속)
+  * PROJECT와 **1:N** 관계 (BELONGS_TO)
+    - DEPARTMENT → PROJECT: Partial Participation (프로젝트 미보유 가능)
+    - PROJECT → DEPARTMENT: Total Participation (반드시 부서 소속)
+
+### Relational Schema 매핑
+```sql
+-- 먼저 FK 없이 생성 (순환 참조 해결)
+CREATE TABLE DEPARTMENT (
+    department_id VARCHAR2(50) PRIMARY KEY,
+    department_name VARCHAR2(200) NOT NULL,
+    manager_user_id VARCHAR2(50) UNIQUE
+);
+
+-- USER 테이블 생성 후 FK 추가
+ALTER TABLE DEPARTMENT
+ADD CONSTRAINT fk_dept_manager
+    FOREIGN KEY (manager_user_id) REFERENCES "USER"(user_id);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. department_id를 Primary Key로 설정
+3. **순환 참조 문제**: DEPARTMENT ↔ USER가 서로를 참조
+   - 먼저 DEPARTMENT를 FK 없이 생성
+   - USER 테이블 생성 후
+   - ALTER TABLE로 DEPARTMENT에 FK 추가
+4. **MANAGES 관계 (1:1)**: manager_user_id를 UNIQUE FK로 구현 (Total Participation)
+5. **WORKS_FOR 관계 (1:N)**: USER 테이블에서 department_id로 구현
+6. **BELONGS_TO 관계 (1:N)**: PROJECT 테이블에서 department_id로 구현
+
+================================================================================
+
+## 2. USER (사용자)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 시스템을 사용하는 모든 사용자의 정보를 관리하는 핵심 엔티티입니다.
+  LLM 플랫폼의 모든 활동 주체로서, 프로젝트 생성, 세션 실행, 템플릿 작성 등
+  시스템 내 모든 활동의 출발점이 됩니다.
+
+- **속성**:
+  * **user_id (Key Attribute)** - 사용자 고유 식별자
+  * user_name - 사용자 실명
+  * user_email - 이메일 주소
+  * role - 역할 (Admin, Developer, Researcher, Analyst 등)
+  * is_active - 활성 상태 (True/False), Oracle이 Boolean 데이터타입 제공안하여 ('Y', 'N')으로 대체, is_active는 "현재 접속 중" 상태가 아닌 "접속 가능/불가능, 활성화/비활성화"로 표현함.
+  * last_login - 마지막 로그인 시간
+
+- **관계**:
+  * DEPARTMENT와 **1:1** 관계 (MANAGES)
+    - USER → DEPARTMENT: Partial Participation (관리자가 아닐 수 있음)
+    - DEPARTMENT → USER: Total Participation (반드시 관리자 필요)
+  * DEPARTMENT와 **N:1** 관계 (WORKS_FOR)
+    - USER → DEPARTMENT: Total Participation (반드시 부서 소속)
+    - DEPARTMENT → USER: Total Participation (반드시 직원 보유)
+  * PROJECT와 **1:N** 관계 (CREATES_PROJ)
+    - USER → PROJECT: Partial Participation (프로젝트 미생성 가능)
+    - PROJECT → USER: Total Participation (반드시 생성자 필요)
+  * SESSIONS와 **1:N** 관계 (USES)
+    - USER → SESSIONS: Partial Participation (세션 미생성 가능)
+    - SESSIONS → USER: Total Participation (반드시 사용자 필요)
+  * PROMPT_TEMPLATE과 **1:N** 관계 (CREATES_TEPL)
+    - USER → PROMPT_TEMPLATE: Partial Participation (템플릿 미생성 가능)
+    - PROMPT_TEMPLATE → USER: Total Participation (반드시 생성자 필요)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE "USER" (
+    user_id VARCHAR2(50) PRIMARY KEY,
+    user_name VARCHAR2(100) NOT NULL,
+    user_email VARCHAR2(200) NOT NULL UNIQUE,
+    role VARCHAR2(50) NOT NULL,
+    is_active CHAR(1) DEFAULT 'Y' CHECK (is_active IN ('Y', 'N')),
+    last_login TIMESTAMP,
+    department_id VARCHAR2(50) NOT NULL,
+    CONSTRAINT fk_user_dept FOREIGN KEY (department_id)
+        REFERENCES DEPARTMENT(department_id)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. user_id를 Primary Key로 설정
+3. user_email은 UNIQUE 제약으로 중복 방지
+4. is_active는 CHECK 제약으로 'Y' 또는 'N'만 허용
+5. **WORKS_FOR 관계 (N:1)**: department_id를 NOT NULL FK로 구현 (Total Participation)
+6. **MANAGES 관계 (1:1)**: DEPARTMENT 테이블에서 manager_user_id로 구현
+7. **1:N 관계들 (CREATES_PROJ, USES, CREATES_TEPL)**: N쪽 테이블에 FK로 구현
+
+================================================================================
+
+## 3. PROJECT (프로젝트)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: LLM을 활용한 각종 프로젝트 정보를 관리하는 엔티티입니다.
+  부서별로 진행되는 AI/ML 프로젝트를 추적하고, 관련 세션과 사용량을 집계하는 단위가 됩니다.
+
+- **속성**:
+  * **project_id (Key Attribute)** - 프로젝트 고유 식별자
+  * project_name - 프로젝트명 (고객서비스 챗봇, 문서요약 시스템 등)
+  * description - 프로젝트 설명 (목적, 범위, 마일스톤 등)
+  * created_at - 생성 시간
+
+- **관계**:
+  * USER와 **N:1** 관계 (CREATES_PROJ)
+    - PROJECT → USER: Total Participation (반드시 생성자 필요)
+    - USER → PROJECT: Partial Participation (프로젝트 미생성 가능)
+  * DEPARTMENT와 **N:1** 관계 (BELONGS_TO)
+    - PROJECT → DEPARTMENT: Total Participation (반드시 부서 소속)
+    - DEPARTMENT → PROJECT: Partial Participation (프로젝트 미보유 가능)
+  * SESSIONS와 **1:N** 관계 (RELATED_TO)
+    - PROJECT → SESSIONS: Partial Participation (세션 미보유 가능)
+    - SESSIONS → PROJECT: Partial Participation (프로젝트 미연결 가능)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE PROJECT (
+    project_id VARCHAR2(50) PRIMARY KEY,
+    project_name VARCHAR2(200) NOT NULL,
+    description CLOB,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    creator_user_id VARCHAR2(50) NOT NULL,
+    department_id VARCHAR2(50) NOT NULL,
+    CONSTRAINT fk_project_user FOREIGN KEY (creator_user_id)
+        REFERENCES "USER"(user_id),
+    CONSTRAINT fk_project_dept FOREIGN KEY (department_id)
+        REFERENCES DEPARTMENT(department_id)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. project_id를 Primary Key로 설정
+3. created_at은 DEFAULT로 현재 시간 자동 설정
+4. **CREATES_PROJ 관계 (N:1)**: creator_user_id를 NOT NULL FK로 구현 (Total Participation)
+5. **BELONGS_TO 관계 (N:1)**: department_id를 NOT NULL FK로 구현 (Total Participation)
+6. **RELATED_TO 관계 (1:N)**: SESSIONS 테이블에서 project_id로 구현 (NULL 가능)
+7. description은 CLOB 타입으로 긴 텍스트 허용
+
+================================================================================
+
+## 4. MODEL (LLM 모델)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 시스템에서 사용 가능한 LLM 모델들의 마스터 정보를 관리하는 엔티티입니다.
+  GPT-oss, Mistral, LLaMA 등 다양한 오픈소스 모델의 기본 정보를 저장합니다.
+
+- **속성**:
+  * **model_id (Key Attribute)** - 모델 고유 식별자
+  * model_name - 모델명 (gpt-oss-120b, Mistral-8b, LLaMA-2-70B 등)
+  * model_type - 모델 유형 (Chat, Completion, Embedding 등)
+
+- **관계**:
+  * MODEL_CONFIG와 **1:N** 관계 (HAS_CONFIG)
+    - MODEL → MODEL_CONFIG: Partial Participation (설정 미보유 가능)
+    - MODEL_CONFIG → MODEL: Total Participation (반드시 모델 필요)
+  * DEPLOYMENTS와 **1:N** 관계 (DEPLOYED_AS)
+    - MODEL → DEPLOYMENTS: Partial Participation (미배포 가능)
+    - DEPLOYMENTS → MODEL: Total Participation (반드시 모델 필요)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE MODEL (
+    model_id VARCHAR2(50) PRIMARY KEY,
+    model_name VARCHAR2(200) NOT NULL,
+    model_type VARCHAR2(100) NOT NULL
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. model_id를 Primary Key로 설정
+3. 모든 속성은 NOT NULL (필수 정보)
+4. **HAS_CONFIG 관계 (1:N)**: MODEL_CONFIG 테이블에서 model_id로 구현
+5. **DEPLOYED_AS 관계 (1:N)**: DEPLOYMENTS 테이블에서 model_id로 구현
+6. 다른 테이블에 의존하지 않는 독립 엔티티
+
+================================================================================
+
+## 5. MODEL_CONFIG (모델 설정)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 각 모델의 세부 파라미터 설정을 관리하는 엔티티입니다.
+  동일한 모델에 대해 여러 가지 설정 프리셋을 만들어 용도별로 최적화된 설정을 재사용할 수 있습니다.
+
+- **속성**:
+  * **config_id (Key Attribute)** - 설정 고유 식별자
+  * config_name - 설정명 (프리셋 용도를 나타내는 이름)
+  * max_tokens - 최대 토큰 수 (예: 4096)
+  * temperature - 온도 파라미터 (0.0~2.0 범위)
+  * top_p - 누적 확률 임계값 (0.0~1.0 범위)
+  * top_k - 선택 가능한 토큰을 상위 k개로 제한
+  * created_at - 생성 시간 (이전 과제에서 설명엔 포함, 그림에 누락이라고 피드백을 받았는데, 최종적으로 포함시키는 것으로 결론지었습니다.)
+
+- **관계**:
+  * MODEL과 **N:1** 관계 (HAS_CONFIG)
+    - MODEL_CONFIG → MODEL: Total Participation (반드시 모델 필요)
+    - MODEL → MODEL_CONFIG: Partial Participation (설정 미보유 가능)
+  * SESSION_LOGS와 **1:N** 관계 (APPLIES_CONFIG)
+    - MODEL_CONFIG → SESSION_LOGS: Partial Participation (적용 안될 수도 있음)
+    - SESSION_LOGS → MODEL_CONFIG: Partial Participation (기본 설정 사용시 NULL)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE MODEL_CONFIG (
+    config_id VARCHAR2(50) PRIMARY KEY,
+    config_name VARCHAR2(200) NOT NULL,
+    max_tokens NUMBER(10) NOT NULL,
+    temperature NUMBER(3,2) CHECK (temperature BETWEEN 0 AND 2),
+    top_p NUMBER(3,2) CHECK (top_p BETWEEN 0 AND 1),
+    top_k NUMBER(10),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    model_id VARCHAR2(50) NOT NULL,
+    CONSTRAINT fk_config_model FOREIGN KEY (model_id)
+        REFERENCES MODEL(model_id)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. config_id를 Primary Key로 설정
+3. **HAS_CONFIG 관계 (N:1)**: model_id를 NOT NULL FK로 구현 (Total Participation)
+4. CHECK 제약조건으로 파라미터 범위 제한:
+   - temperature: 0~2 범위
+   - top_p: 0~1 범위
+5. created_at은 DEFAULT로 현재 시간 자동 설정
+6. **APPLIES_CONFIG 관계 (1:N)**: SESSION_LOGS에서 config_id로 구현 (NULL 가능)
+
+================================================================================
+
+## 6. DATASET (데이터셋)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 모델 파인튜닝이나 추가 학습에 사용되는 데이터셋 정보를 관리하는 엔티티입니다.
+  커스텀 모델 학습을 위한 훈련 데이터를 관리합니다.
+
+- **속성**:
+  * **dataset_id (Key Attribute)** - 데이터셋 고유 식별자
+  * learning_type - 학습 유형 (파인튜닝, 프롬프트학습, 전이학습, 강화학습 등)
+  * description - 데이터셋 설명 (출처, 크기, 품질, 전처리 방법, 용도 등)
+  * s3_path - S3 저장 경로
+  * created_at - 생성 시간
+
+- **관계**:
+  * DEPLOYMENTS와 **1:N** 관계 (USES_DATA)
+    - DATASET → DEPLOYMENTS: Partial Participation (미사용 가능)
+    - DEPLOYMENTS → DATASET: Partial Participation (데이터셋 없이 배포 가능)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE DATASET (
+    dataset_id VARCHAR2(50) PRIMARY KEY,
+    learning_type VARCHAR2(100) NOT NULL,
+    description CLOB,
+    s3_path VARCHAR2(500) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. dataset_id를 Primary Key로 설정
+3. **USES_DATA 관계 (1:N)**: DEPLOYMENTS 테이블에서 dataset_id로 구현 (NULL 가능)
+4. description은 CLOB (대용량 텍스트 허용)
+5. s3_path는 VARCHAR2(500)으로 긴 경로 지원
+6. created_at은 DEFAULT로 현재 시간 자동 설정
+7. 다른 테이블에 의존하지 않는 독립 엔티티
+
+================================================================================
+
+## 7. DEPLOYMENTS (배포 환경)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: LLM 모델이 실제로 배포되어 실행되는 서버 환경 정보를 관리하는 엔티티입니다.
+  모델의 물리적 배포 위치와 리소스 할당 상태를 추적합니다.
+
+- **속성**:
+  * **deployment_id (Key Attribute)** - 배포 고유 식별자
+  * server_name - 서버명 (호스트명 또는 IP)
+  * gpu_count - GPU 개수 (성능에 직접적 영향)
+  * environment - 배포 환경 (개발, 테스트, 스테이징, 프로덕션)
+  * status - 배포 상태 (활성, 비활성, 유지보수, 오류)
+
+- **관계**:
+  * MODEL과 **N:1** 관계 (DEPLOYED_AS)
+    - DEPLOYMENTS → MODEL: Total Participation (반드시 모델 필요)
+    - MODEL → DEPLOYMENTS: Partial Participation (미배포 가능)
+  * DATASET과 **N:1** 관계 (USES_DATA)
+    - DEPLOYMENTS → DATASET: Partial Participation (데이터셋 없이 배포 가능)
+    - DATASET → DEPLOYMENTS: Partial Participation (미사용 가능)
+  * SESSION_LOGS와 **1:N** 관계 (DEPLOYED_IN)
+    - DEPLOYMENTS → SESSION_LOGS: Partial Participation (로그 미보유 가능)
+    - SESSION_LOGS → DEPLOYMENTS: Total Participation (반드시 배포 정보 필요)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE DEPLOYMENTS (
+    deployment_id VARCHAR2(50) PRIMARY KEY,
+    server_name VARCHAR2(200) NOT NULL,
+    gpu_count NUMBER(5) NOT NULL,
+    environment VARCHAR2(50) NOT NULL,
+    status VARCHAR2(50) NOT NULL,
+    model_id VARCHAR2(50) NOT NULL,
+    dataset_id VARCHAR2(50),
+    CONSTRAINT fk_deploy_model FOREIGN KEY (model_id)
+        REFERENCES MODEL(model_id),
+    CONSTRAINT fk_deploy_dataset FOREIGN KEY (dataset_id)
+        REFERENCES DATASET(dataset_id)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. deployment_id를 Primary Key로 설정
+3. **DEPLOYED_AS 관계 (N:1)**: model_id를 NOT NULL FK로 구현 (Total Participation)
+4. **USES_DATA 관계 (N:1)**: dataset_id를 NULL 가능 FK로 구현 (Partial Participation)
+5. **DEPLOYED_IN 관계 (1:N)**: SESSION_LOGS에서 deployment_id로 구현
+6. environment, status는 한글 값 사용 ('프로덕션', '활성' 등)
+
+================================================================================
+
+## 8. PROMPT_TEMPLATE (프롬프트 템플릿)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 재사용 가능한 프롬프트 템플릿을 관리하는 엔티티입니다.
+  표준화된 프롬프트를 템플릿화하여 일관성 있는 LLM 활용을 지원합니다.
+
+- **속성**:
+  * **template_id (Key Attribute)** - 템플릿 고유 식별자
+  * template_name - 템플릿명 (이메일요약, 코드리뷰, 번역템플릿 등)
+  * prompt_s3_path - 프롬프트 S3 경로
+  * description - 템플릿 설명 (사용 목적, 예상 입출력, 주의사항 등)
+  * task_category - 작업 카테고리 (요약, 번역, 생성, 분석, 코딩 등)
+  * variables - 템플릿 변수 ({user_input}, {context}, {language} 등)
+  * version - 버전 (1.0, 1.1, 2.0 등)
+  * usage_count - 사용 횟수
+  * created_at - 생성 시간
+
+- **관계**:
+  * USER와 **N:1** 관계 (CREATES_TEPL)
+    - PROMPT_TEMPLATE → USER: Total Participation (반드시 생성자 필요)
+    - USER → PROMPT_TEMPLATE: Partial Participation (템플릿 미생성 가능)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE PROMPT_TEMPLATE (
+    template_id VARCHAR2(50) PRIMARY KEY,
+    template_name VARCHAR2(200) NOT NULL,
+    prompt_s3_path VARCHAR2(500) NOT NULL,
+    description CLOB,
+    task_category VARCHAR2(100) NOT NULL,
+    variables VARCHAR2(1000),
+    version VARCHAR2(20) NOT NULL,
+    usage_count NUMBER(10) DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    creator_user_id VARCHAR2(50) NOT NULL,
+    CONSTRAINT fk_template_user FOREIGN KEY (creator_user_id)
+        REFERENCES "USER"(user_id)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. template_id를 Primary Key로 설정
+3. **CREATES_TEPL 관계 (N:1)**: creator_user_id를 NOT NULL FK로 구현 (Total Participation)
+4. usage_count는 DEFAULT 0으로 초기화
+5. created_at은 DEFAULT로 현재 시간 자동 설정
+6. description은 CLOB (긴 설명 허용)
+7. task_category는 한글 값 사용 ('요약', '번역', '코딩' 등)
+
+
+## 9. SESSIONS (사용 세션)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Strong Entity
+- **설명**: 사용자가 LLM을 사용하는 개별 작업 세션을 관리하는 엔티티입니다.
+  하나의 세션은 사용자가 시스템에 접속하여 여러 번의 질의응답을 수행하는 하나의 작업 단위를 나타냅니다.
+
+- **속성**:
+  * **session_id (Key Attribute)** - 세션 고유 식별자
+  * start_time - 시작 시간
+  * end_time - 종료 시간 (NULL 가능)
+  * session_type - 세션 유형 (개발, 테스트, 프로덕션, 실험 등)
+  * status - 세션 상태 (진행중, 완료, 오류, 중단 등)
+
+- **관계**:
+  * USER와 **N:1** 관계 (USES)
+    - SESSIONS → USER: Total Participation (반드시 사용자 필요)
+    - USER → SESSIONS: Partial Participation (세션 미생성 가능)
+  * PROJECT와 **N:1** 관계 (RELATED_TO)
+    - SESSIONS → PROJECT: Partial Participation (프로젝트 미연결 가능)
+    - PROJECT → SESSIONS: Partial Participation (세션 미보유 가능)
+  * SESSION_LOGS와 **1:N** 관계 (HAS_SESSION, Identifying Relationship)
+    - SESSIONS → SESSION_LOGS: Partial Participation (로그 미보유 가능)
+    - SESSION_LOGS → SESSIONS: Total Participation (반드시 세션 소속)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE SESSIONS (
+    session_id VARCHAR2(50) PRIMARY KEY,
+    start_time TIMESTAMP NOT NULL,
+    end_time TIMESTAMP,
+    session_type VARCHAR2(50) NOT NULL,
+    status VARCHAR2(50) NOT NULL,
+    user_id VARCHAR2(50) NOT NULL,
+    project_id VARCHAR2(50),
+    CONSTRAINT fk_session_user FOREIGN KEY (user_id)
+        REFERENCES "USER"(user_id),
+    CONSTRAINT fk_session_project FOREIGN KEY (project_id)
+        REFERENCES PROJECT(project_id),
+    CONSTRAINT chk_session_time CHECK (end_time IS NULL OR end_time >= start_time)
+);
+```
+
+### 매핑 설명
+1. Strong Entity이므로 독립적인 테이블로 생성
+2. session_id를 Primary Key로 설정
+3. **USES 관계 (N:1)**: user_id를 NOT NULL FK로 구현 (Total Participation)
+4. **RELATED_TO 관계 (N:1)**: project_id를 NULL 가능 FK로 구현 (Partial Participation)
+5. CHECK 제약: end_time이 start_time보다 나중이거나 NULL
+6. **HAS_SESSION 관계 (1:N)**: SESSION_LOGS에서 Identifying Relationship으로 구현
+7. status는 한글 값 사용 ('진행중', '완료', '오류')
+
+================================================================================
+
+## 10. SESSION_LOGS (세션 로그 - Weak Entity)
+================================================================================
+
+### ER Schema
+- **엔티티 타입**: Weak Entity (약한 엔티티)
+- **설명**: 각 세션 내에서 발생하는 개별 요청-응답 쌍을 기록하는 약한 엔티티입니다.
+  SESSIONS에 완전히 종속되며, 하나의 세션에서 여러 번의 LLM 호출이 순차적으로 발생한 내역을 상세히 저장합니다.
+
+- **속성**:
+  * **log_sequence (Partial Key)** - 세션 내 로그 순번 (1, 2, 3...)
+  * request_time - 요청 시간
+  * request_prompt_s3_path - 요청 프롬프트 S3 경로
+  * response_s3_path - 응답 S3 경로
+  * token_used - 사용 토큰 수
+  * response_time - 응답 완료 시간
+  * **latency (Derived Attribute)** - 응답 시간 - 요청 시간 = 실제 처리 시간
+
+- **Weak Entity 특징**:
+  * SESSIONS 엔티티에 완전히 종속 (세션 삭제시 로그도 삭제)
+  * session_id + log_sequence 조합으로만 유일하게 식별
+  * Identifying Relationship (HAS_SESSION)로 SESSIONS와 연결
+
+- **관계**:
+  * SESSIONS와 **N:1** 관계 (HAS_SESSION, Identifying)
+    - SESSION_LOGS → SESSIONS: Total Participation (반드시 세션 소속)
+    - SESSIONS → SESSION_LOGS: Partial Participation (로그 미보유 가능)
+  * MODEL_CONFIG와 **N:1** 관계 (APPLIES_CONFIG)
+    - SESSION_LOGS → MODEL_CONFIG: Partial Participation (기본 설정 사용시 NULL)
+    - MODEL_CONFIG → SESSION_LOGS: Partial Participation (적용 안될 수도 있음)
+  * DEPLOYMENTS와 **N:1** 관계 (DEPLOYED_IN)
+    - SESSION_LOGS → DEPLOYMENTS: Total Participation (반드시 배포 정보 필요)
+    - DEPLOYMENTS → SESSION_LOGS: Partial Participation (로그 미보유 가능)
+
+### Relational Schema 매핑
+```sql
+CREATE TABLE SESSION_LOGS (
+    session_id VARCHAR2(50),
+    log_sequence NUMBER(10),
+    request_time TIMESTAMP NOT NULL,
+    request_prompt_s3_path VARCHAR2(500) NOT NULL,
+    response_s3_path VARCHAR2(500) NOT NULL,
+    token_used NUMBER(10) NOT NULL,
+    response_time TIMESTAMP NOT NULL,
+    config_id VARCHAR2(50),
+    deployment_id VARCHAR2(50) NOT NULL,
+    CONSTRAINT pk_session_logs PRIMARY KEY (session_id, log_sequence),
+    CONSTRAINT fk_logs_session FOREIGN KEY (session_id)
+        REFERENCES SESSIONS(session_id) ON DELETE CASCADE,
+    CONSTRAINT fk_logs_config FOREIGN KEY (config_id)
+        REFERENCES MODEL_CONFIG(config_id),
+    CONSTRAINT fk_logs_deployment FOREIGN KEY (deployment_id)
+        REFERENCES DEPLOYMENTS(deployment_id),
+    CONSTRAINT chk_logs_time CHECK (response_time >= request_time)
+);
+
+-- 시퀀스 생성 (log_sequence 자동 증가용)
+CREATE SEQUENCE seq_log_sequence
+    START WITH 1
+    INCREMENT BY 1
+    NOCACHE
+    NOCYCLE;
+```
+
+### 매핑 설명
+1. **Weak Entity 구현**:
+   - 상위 엔티티(SESSIONS)의 PK를 포함한 복합키 사용
+   - session_id + log_sequence를 Primary Key로 설정
+   - session_id는 동시에 Foreign Key
+2. **ON DELETE CASCADE**: 상위 세션 삭제시 로그도 자동 삭제
+3. **HAS_SESSION 관계 (N:1, Identifying)**: session_id를 NOT NULL FK로 구현
+4. **APPLIES_CONFIG 관계 (N:1)**: config_id를 NULL 가능 FK로 구현 (Partial Participation)
+5. **DEPLOYED_IN 관계 (N:1)**: deployment_id를 NOT NULL FK로 구현 (Total Participation)
+6. CHECK 제약: response_time이 request_time보다 나중
+7. **Sequence 활용**: log_sequence 자동 증가를 위한 시퀀스 생성
+8. **latency (Derived Attribute)**:
+   - 데이터베이스에 저장하지 않음 (계산으로 도출)
+   - 쿼리시: `SELECT (response_time - request_time) AS latency FROM SESSION_LOGS`
+
+================================================================================
+
+================================================================================
+관계 간 연결 매핑 요약 (13개 관계)
+================================================================================
+
+### 1. 조직 및 사용자 도메인 내부 관계 (6개)
+
+1. **DEPARTMENT ↔ USER (MANAGES)** - 1:1 관계, 순환 참조
+   - DEPARTMENT.manager_user_id → USER.user_id (UNIQUE FK)
+   - DEPARTMENT: Total Participation (반드시 관리자 필요)
+   - USER: Partial Participation (관리자가 아닐 수 있음)
+
+2. **USER → DEPARTMENT (WORKS_FOR)** - N:1 관계
+   - USER.department_id → DEPARTMENT.department_id (NOT NULL FK)
+   - USER: Total Participation (반드시 부서 소속)
+   - DEPARTMENT: Total Participation (반드시 직원 보유)
+
+3. **USER → PROJECT (CREATES_PROJ)** - 1:N 관계
+   - PROJECT.creator_user_id → USER.user_id (NOT NULL FK)
+   - USER: Partial Participation (프로젝트 미생성 가능)
+   - PROJECT: Total Participation (반드시 생성자 필요)
+
+4. **DEPARTMENT → PROJECT (BELONGS_TO)** - 1:N 관계
+   - PROJECT.department_id → DEPARTMENT.department_id (NOT NULL FK)
+   - DEPARTMENT: Partial Participation (프로젝트 미보유 가능)
+   - PROJECT: Total Participation (반드시 부서 소속)
+
+5. **USER → SESSIONS (USES)** - 1:N 관계
+   - SESSIONS.user_id → USER.user_id (NOT NULL FK)
+   - USER: Partial Participation (세션 미생성 가능)
+   - SESSIONS: Total Participation (반드시 사용자 필요)
+
+6. **PROJECT → SESSIONS (RELATED_TO)** - 1:N 관계
+   - SESSIONS.project_id → PROJECT.project_id (NULL 가능 FK)
+   - PROJECT: Partial Participation (세션 미보유 가능)
+   - SESSIONS: Partial Participation (프로젝트 미연결 가능)
+
+### 2. 세션 로그 관계 (1개)
+
+7. **SESSIONS → SESSION_LOGS (HAS_SESSION)** - 1:N 관계, Identifying Relationship
+   - SESSION_LOGS.session_id → SESSIONS.session_id (PK + FK, CASCADE)
+   - SESSIONS: Partial Participation (로그 미보유 가능)
+   - SESSION_LOGS: Total Participation (반드시 세션 소속)
+
+### 3. 모델 및 배포 도메인 내부 관계 (3개)
+
+8. **MODEL → MODEL_CONFIG (HAS_CONFIG)** - 1:N 관계
+   - MODEL_CONFIG.model_id → MODEL.model_id (NOT NULL FK)
+   - MODEL: Partial Participation (설정 미보유 가능)
+   - MODEL_CONFIG: Total Participation (반드시 모델 필요)
+
+9. **MODEL → DEPLOYMENTS (DEPLOYED_AS)** - 1:N 관계
+   - DEPLOYMENTS.model_id → MODEL.model_id (NOT NULL FK)
+   - MODEL: Partial Participation (미배포 가능)
+   - DEPLOYMENTS: Total Participation (반드시 모델 필요)
+
+10. **DATASET → DEPLOYMENTS (USES_DATA)** - 1:N 관계
+    - DEPLOYMENTS.dataset_id → DATASET.dataset_id (NULL 가능 FK)
+    - DATASET: Partial Participation (미사용 가능)
+    - DEPLOYMENTS: Partial Participation (데이터셋 없이 배포 가능)
+
+### 4. 도메인 간 연결 관계 (3개)
+
+11. **USER → PROMPT_TEMPLATE (CREATES_TEPL)** - 1:N 관계
+    - PROMPT_TEMPLATE.creator_user_id → USER.user_id (NOT NULL FK)
+    - USER: Partial Participation (템플릿 미생성 가능)
+    - PROMPT_TEMPLATE: Total Participation (반드시 생성자 필요)
+
+12. **MODEL_CONFIG → SESSION_LOGS (APPLIES_CONFIG)** - 1:N 관계
+    - SESSION_LOGS.config_id → MODEL_CONFIG.config_id (NULL 가능 FK)
+    - MODEL_CONFIG: Partial Participation (적용 안될 수도 있음)
+    - SESSION_LOGS: Partial Participation (기본 설정 사용시 NULL)
+
+13. **DEPLOYMENTS → SESSION_LOGS (DEPLOYED_IN)** - 1:N 관계
+    - SESSION_LOGS.deployment_id → DEPLOYMENTS.deployment_id (NOT NULL FK)
+    - DEPLOYMENTS: Partial Participation (로그 미보유 가능)
+    - SESSION_LOGS: Total Participation (반드시 배포 정보 필요)
+
+================================================================================
+ER Schema 수정사항
+================================================================================
+
+### ER Schema 자체 수정 사항 없음
+erd_readme.txt에 정의된 ER Schema를 그대로 Relational Schema로 매핑하였습니다.
+엔티티 구조, 관계, 속성 등은 변경 없이 유지되었습니다.
+model_config entity에 created_at attribute는 포함시켰습니다.
+user의 is_active는 "현재 접속 중"이 아닌 "활성화/비활성화" 입니다.
+
+### 중요 발견사항: Derived Attribute
+**SESSION_LOGS.latency는 Derived Attribute입니다.**
+- 정의: response_time - request_time = 실제 처리 시간
+- 저장 방식: 데이터베이스에 컬럼으로 저장하지 않음
+- 사용 방법: 쿼리 시점에 계산하여 사용
+  ```sql
+  SELECT session_id, log_sequence,
+         (response_time - request_time) AS latency
+  FROM SESSION_LOGS;
+  ```
+
+================================================================================
+추가 구현 사항 (데이터 무결성)
+================================================================================
+
+1. **CHECK 제약조건**:
+   - USER.is_active: 'Y' 또는 'N'만 허용
+   - MODEL_CONFIG.temperature: 0~2 범위 제한
+   - MODEL_CONFIG.top_p: 0~1 범위 제한
+   - SESSIONS: end_time >= start_time 검증
+   - SESSION_LOGS: response_time >= request_time 검증
+
+2. **DEFAULT 값 설정**:
+   - created_at 필드: CURRENT_TIMESTAMP 자동 설정
+   - usage_count: 0으로 초기화
+   - is_active: 'Y'로 초기화
+
+3. **UNIQUE 제약조건**:
+   - USER.user_email: 이메일 중복 방지
+   - DEPARTMENT.manager_user_id: 1:1 관계 보장
+
+4. **CASCADE 동작**:
+   - SESSION_LOGS: 상위 세션 삭제시 로그도 함께 삭제 (ON DELETE CASCADE)
+
+5. **Sequence**:
+   - seq_log_sequence: SESSION_LOGS의 log_sequence 자동 증가
+
+6. **한글 데이터 처리**:
+   - 실제 INSERT 데이터는 한글 값 사용
+   - VARCHAR2로 한글 문자 정상 저장
+
+================================================================================
+작성 완료
+================================================================================
+작성일: 2025-10-19 (초안)
+재작성: 2025-10-28 (erd_readme.txt 기반 완전 재작성)
+팀원: 상재 (MODEL, MODEL_CONFIG, DEPLOYMENTS, DATASET, PROMPT_TEMPLATE)
+     영진 (DEPARTMENT, USER, PROJECT, SESSIONS, SESSION_LOGS)
+     형래(전체 create, insert문 생성)
+================================================================================
